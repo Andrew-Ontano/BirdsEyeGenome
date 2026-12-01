@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
-from collections import Counter
+import collections
 from collections.abc import Iterable, Iterator
 import concurrent.futures
 from hmmlearn.hmm import GaussianHMM
 import itertools
 import json
 import matplotlib.colors as mcolors
+import multiprocessing
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -43,9 +44,12 @@ def read_genome(
     if not file_path.exists() or not file_path.is_file():
         raise FileNotFoundError(f"Input file does not exist or is not a file: {input_file}")
     if file_path.suffix.lower() == ".gz":
+        print("here")
         with gzip.open(input_file, "rt") as f:
             yield from SeqIO.parse(f, input_format)
     else:
+        print("nope")
+
         yield from SeqIO.parse(str(file_path), input_format)
 
 
@@ -84,8 +88,9 @@ def window_task_generator(
             - "end": End position (0-based exclusive).
             - "window_size": Actual window length in base pairs.
             - "sequence": Subsequence string for the window.
-            - "kmers": List of k-mer strings to count.
+            - "kmer_size": Length of the k-mers to count.
     """
+    kmer_size = len(kmer_list[0]) if kmer_list else 0
     for record in records:
         seq_str = str(record.seq).upper()
         seq_len = len(seq_str)
@@ -102,7 +107,7 @@ def window_task_generator(
                 "end": end,
                 "window_size": actual_window_size,
                 "sequence": subseq,
-                "kmers": kmer_list,
+                "kmer_size": kmer_size,
             }
 
 
@@ -121,35 +126,58 @@ def calculate_complexity(sequence: str) -> float:
     return len(zlib.compress(sequence.encode("ascii"))) / len(sequence)
 
 
+# Lookup table: ASCII byte -> base-4 digit (A=0, C=1, G=2, T=3); anything else (N, IUPAC) -> 255.
+# Base-4 digits in this order make the k-mer index equal to the k-mer's position in
+# set_mers(), which sorts the k-mers lexicographically over "ACGT".
+_BASE_LUT = np.full(256, 255, dtype=np.uint8)
+for _digit, _base in enumerate(b"ACGT"):
+    _BASE_LUT[_base] = _digit
+
+def count_kmers_array(sequence: str, kmer_size: int) -> np.ndarray:
+    """Count every k-mer in a sequence as a dense array in set_mers() order.
+
+    K-mers that contain a character other than A, C, G or T (after upper-casing) are
+    skipped, matching the previous dictionary-based behavior.
+
+    Args:
+        sequence (str): DNA sequence string.
+        kmer_size (int): Length of the k-mers to count.
+
+    Returns:
+        np.ndarray: uint32 array of length 4**kmer_size; entry i is the count of the
+            i-th k-mer of set_mers(kmer_size).
+    """
+    n_kmers = 4 ** kmer_size
+    n_positions = len(sequence) - kmer_size + 1
+    if kmer_size <= 0 or n_positions <= 0:
+        return np.zeros(n_kmers, dtype=np.uint32)
+
+    digits = _BASE_LUT[np.frombuffer(sequence.upper().encode("ascii"), dtype=np.uint8)]
+    index = np.zeros(n_positions, dtype=np.int64)
+    invalid = np.zeros(n_positions, dtype=bool)
+    for offset in range(kmer_size):
+        column = digits[offset: offset + n_positions]
+        invalid |= column == 255
+        index = index * 4 + column
+    return np.bincount(index[~invalid], minlength=n_kmers).astype(np.uint32)
+
 def count_mers(task: dict[str, Any]) -> dict[str, Any]:
     """Count occurrences of each k-mer within a window sequence task.
 
     Args:
         task (dict[str, Any]): Window task dictionary containing "seq_name", "start",
-            "end", "window_size", "sequence", and "kmers".
+            "end", "window_size", "sequence", and "kmer_size".
 
     Returns:
-        dict[str, Any]: Dictionary containing task metadata and a "counts" mapping of
-            each k-mer to its count in the window.
+        dict[str, Any]: Dictionary containing task metadata and "counts", a dense uint32
+            array in set_mers() order (see count_kmers_array).
     """
-    subseq = task["sequence"].upper()
-    kmers = task["kmers"]
-    kmer_len = len(kmers[0]) if kmers else 0
-
-    counts = {kmer: 0 for kmer in kmers}
-    seq_len = len(subseq)
-
-    if seq_len >= kmer_len > 0:
-        kmer_list = [subseq[i: i + kmer_len] for i in range(seq_len - kmer_len + 1)]
-        for kmer, count in Counter(kmer_list).items():
-            if kmer in counts:
-                counts[kmer] = count
     return {
         "seq_name": task["seq_name"],
         "start": task["start"],
         "end": task["end"],
         "window_size": task["window_size"],
-        "counts": counts,
+        "counts": count_kmers_array(task["sequence"], task["kmer_size"]),
     }
 
 
@@ -158,7 +186,7 @@ def window_task(task: dict[str, Any]) -> dict[str, Any]:
 
     Args:
         task (dict[str, Any]): Window task dictionary containing "seq_name", "start",
-            "end", "window_size", "sequence", and "kmers".
+            "end", "window_size", "sequence", and "kmer_size".
 
     Returns:
         dict[str, Any]: Dictionary containing task metadata, "complexity", and "counts".
@@ -168,12 +196,63 @@ def window_task(task: dict[str, Any]) -> dict[str, Any]:
     return counts_res
 
 
+def window_chunk_task(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Process a batch of window tasks in one worker call (picklable pool target)."""
+    return [window_task(task) for task in tasks]
+
+
+def _chunked(items: Iterable[Any], size: int) -> Iterator[list[Any]]:
+    """Yield successive lists of up to ``size`` items from an iterable."""
+    iterator = iter(items)
+    while chunk := list(itertools.islice(iterator, size)):
+        yield chunk
+
+
+def process_windows(
+    tasks: Iterable[dict[str, Any]],
+    threads: int = 1,
+    chunk_size: int = 256,
+    max_inflight_per_worker: int = 4,
+) -> Iterator[dict[str, Any]]:
+    """Lazily process window tasks, in order, with bounded memory.
+
+    Unlike ``Pool.imap``, which drains its input iterable eagerly into an unbounded
+    queue, at most ``threads * max_inflight_per_worker`` chunks are held in flight, so
+    memory stays proportional to the chunk size rather than the genome size.
+
+    Args:
+        tasks (Iterable[dict[str, Any]]): Window tasks from window_task_generator.
+        threads (int): Number of worker processes; 1 runs inline with no pool.
+        chunk_size (int): Window tasks sent to a worker per call.
+        max_inflight_per_worker (int): Submitted-but-unconsumed chunks allowed per worker.
+
+    Yields:
+        dict[str, Any]: Window results in the same order as the input tasks.
+    """
+    if threads <= 1:
+        for task in tasks:
+            yield window_task(task)
+        return
+
+    max_inflight = threads * max_inflight_per_worker
+    pending: collections.deque = collections.deque()
+    with multiprocessing.Pool(processes=threads) as pool:
+        for chunk in _chunked(tasks, chunk_size):
+            pending.append(pool.apply_async(window_chunk_task, (chunk,)))
+            if len(pending) >= max_inflight:
+                yield from pending.popleft().get()
+        while pending:
+            yield from pending.popleft().get()
+
+
 def init_db(db_path: str, kmers: list[str] | None = None, kmer_size: int = 3) -> sqlite3.Connection:
     db_file = Path(db_path)
     if db_file.exists():
         db_file.unlink()
 
     conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA journal_mode = OFF")
+    conn.execute("PRAGMA synchronous = OFF")
     cursor = conn.cursor()
 
     cursor.execute("""
@@ -186,7 +265,7 @@ def init_db(db_path: str, kmers: list[str] | None = None, kmer_size: int = 3) ->
     # Added the 'complexity' and 'counts' BLOB column
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS windows (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id INTEGER PRIMARY KEY,
         library_name TEXT,
         seq_name TEXT,
         window_start INTEGER,
@@ -211,6 +290,21 @@ def init_db(db_path: str, kmers: list[str] | None = None, kmer_size: int = 3) ->
     return conn
 
 
+def _dense_counts(res: dict[str, Any], kmers: list[str], kmer_to_idx: dict[str, int]) -> np.ndarray:
+    """Return a window result's counts as a dense array in ``kmers`` order.
+
+    Accepts the array produced by count_mers, or a legacy {kmer: count} dictionary.
+    """
+    counts = res.get("counts", {})
+    if isinstance(counts, np.ndarray):
+        return counts
+    dense = np.zeros(len(kmers), dtype=np.uint32)
+    for kmer, count in counts.items():
+        if count > 0 and kmer in kmer_to_idx:
+            dense[kmer_to_idx[kmer]] = count
+    return dense
+
+
 def write_counts_db(
         conn: sqlite3.Connection,
         library_name: str,
@@ -218,7 +312,20 @@ def write_counts_db(
         kmers: list[str],
         kmer_size: int | None = None,
         batch_size: int = 10000,
-) -> None:
+) -> int:
+    """Stream window results into the SQLite ``windows`` table.
+
+        Args:
+            conn (sqlite3.Connection): Connection from init_db.
+            library_name (str): Library name stored with every window.
+            results (Iterable[dict[str, Any]]): Window results; consumed lazily.
+            kmers (list[str]): K-mers in the column order of the stored count arrays.
+            kmer_size (int | None): K-mer length; inferred from ``kmers`` when omitted.
+            batch_size (int): Rows per executemany call.
+
+        Returns:
+            int: Number of windows written.
+    """
     cursor = conn.cursor()
 
     if kmer_size is None and kmers and len(kmers) > 0:
@@ -229,22 +336,16 @@ def write_counts_db(
     cursor.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", ("kmer_size", str(kmer_size)))
     cursor.execute("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", ("library_name", library_name))
 
-    # Create a quick lookup map to place counts in the correct array index
     kmer_to_idx = {kmer: i for i, kmer in enumerate(kmers)}
-    num_kmers = len(kmers)
-
+    insert_sql = (
+        "INSERT INTO windows (library_name, seq_name, window_start, window_stop, window_size, complexity, counts) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
     window_rows = []
+    total = 0
 
     for res in results:
-        # Initialize a dense array of zeros
-        # uint32 allows counts up to 4.2 billion; use uint16 if max count < 65,535 for half the storage
-        dense_counts = np.zeros(num_kmers, dtype=np.uint32)
-
-        counts_dict = res.get("counts", {})
-        for kmer, count in counts_dict.items():
-            if count > 0 and kmer in kmer_to_idx:
-                dense_counts[kmer_to_idx[kmer]] = count
-
+        dense_counts = _dense_counts(res, kmers, kmer_to_idx).astype(np.uint32, copy=False)
         window_rows.append((
             library_name,
             res["seq_name"],
@@ -252,34 +353,27 @@ def write_counts_db(
             res["end"],
             res["window_size"],
             float(res.get("complexity", 0.0)),
-            dense_counts.tobytes()  # Convert the numpy array directly to binary
+            dense_counts.tobytes()
         ))
-
         if len(window_rows) >= batch_size:
-            cursor.executemany(
-                "INSERT INTO windows (library_name, seq_name, window_start, window_stop, window_size, complexity, counts) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                window_rows,
-            )
+            cursor.executemany(insert_sql, window_rows)
+            total += len(window_rows)
             window_rows.clear()
     if window_rows:
         # One single executemany handles everything
-        cursor.executemany(
-            "INSERT INTO windows (library_name, seq_name, window_start, window_stop, window_size, complexity, counts) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            window_rows,
-        )
-
+        cursor.executemany(insert_sql, window_rows)
+        total += len(window_rows)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_windows_seq_name ON windows(seq_name)")
     conn.commit()
-
+    return total
 
 def write_counts_beg(
     output_file: str,
     input_file: str,
     library_name: str,
     kmers: list[str],
-    results: list[dict[str, Any]],
-) -> None:
+    results: Iterable[dict[str, Any]],
+) -> int:
     """Write window count results to a tab-separated BEG file with comment metadata.
 
     Args:
@@ -287,7 +381,10 @@ def write_counts_beg(
         input_file (str): Total path to the input sequence file.
         library_name (str): Shortened library name.
         kmers (list[str]): List of k-mers.
-        results (list[dict[str, Any]]): List of window count result dictionaries.
+        results (Iterable[dict[str, Any]]): LWindow count results; consumed lazily.
+
+    Returns:
+        int: Number of windows written.
     """
     abs_input_path = Path(input_file).resolve()
     with open(output_file, "w", encoding="utf-8") as f:
@@ -297,18 +394,21 @@ def write_counts_beg(
         header = ["library_name", "seq_name", "window_start", "window_stop", "window_size", "complexity"] + kmers
         f.write("\t".join(header) + "\n")
 
+        kmer_to_idx = {kmer: i for i, kmer in enumerate(kmers)}
+        total = 0
         for res in results:
-            counts = res.get("counts", {})
-            complexity = res.get("complexity", 0.0)
+            dense = _dense_counts(res, kmers, kmer_to_idx)
             row = [
                 library_name,
                 res["seq_name"],
                 str(res["start"] + 1),
                 str(res["end"]),
                 str(res["window_size"]),
-                str(complexity),
-            ] + [str(counts.get(kmer, 0)) for kmer in kmers]
+                str(res.get("complexity", 0.0)),
+            ] + dense.astype(str).tolist()
             f.write("\t".join(row) + "\n")
+            total += 1
+    return total
 
 
 def kmer_sort_key(kmer: str) -> tuple[int, tuple[int, ...]]:

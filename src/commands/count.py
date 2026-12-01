@@ -1,7 +1,6 @@
 """Command handler for k-mer counting."""
 
 import logging
-import multiprocessing
 from pathlib import Path
 import src.beglib as bl
 import sys
@@ -18,11 +17,11 @@ def run_count(args) -> None:
     try:
         input_path = Path(args.input)
         library_name = input_path.name
-
+        if not input_path.is_file():
+            raise FileNotFoundError(f"Input file does not exist or is not a file: {args.input}")
         records = bl.read_genome(args.input, args.input_format)
         kmers = bl.set_mers(args.kmer_size)
         logger.info("Generated %d k-mers for k-mer size %d", len(kmers), args.kmer_size)
-
 
         task_generator = bl.window_task_generator(
             records,
@@ -31,18 +30,9 @@ def run_count(args) -> None:
             kmer_list=kmers,
             )
 
-        #logger.info("Generated %d window task(s)", len(tasks))
-
         threads = getattr(args, "threads", 1)
-        results = []
-
-        if threads > 1:
-            logger.info("Processing window tasks using %d worker threads/processes", threads)
-            with multiprocessing.Pool(processes=threads) as pool:
-                results = list(pool.imap(bl.window_task, task_generator, chunksize=1000))
-        else:
-            logger.info("Processing window tasks sequentially")
-            results = [bl.window_task(task) for task in task_generator]
+        logger.info("Processing window tasks using %d worker process(es)", max(1, threads))
+        results = bl.process_windows(task_generator, threads=threads)
 
         output_format = getattr(args, "output_format", "beg")
         output_file = args.output
@@ -53,12 +43,14 @@ def run_count(args) -> None:
         logger.info("Writing output to '%s' (format: %s)", output_file, output_format)
         if output_format == "db":
             conn = bl.init_db(output_file, kmers, kmer_size=args.kmer_size)
-            bl.write_counts_db(conn, library_name, results, kmers, kmer_size=args.kmer_size)
-            conn.close()
+            try:
+                window_count = bl.write_counts_db(conn, library_name, results, kmers, kmer_size=args.kmer_size)
+            finally:
+                conn.close()
         else:
-            bl.write_counts_beg(output_file, args.input, library_name, kmers, results)
+            window_count = bl.write_counts_beg(output_file, args.input, library_name, kmers, results)
 
-        logger.info("Successfully completed k-mer counting for %d window(s)", len(results))
+        logger.info("Successfully completed k-mer counting for %d window(s)", window_count)
 
     except FileNotFoundError as err:
         logger.error("%s", err)
